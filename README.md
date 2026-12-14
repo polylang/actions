@@ -6,5 +6,5 @@ Shared GitHub actions for Polylang projects. Provides the following actions:
 - JS and CSS Coding Standard (ESLint)
 - Slack Notifications
 - Distribute
-- Build distribution ZIP (reusable workflow)
+- Build ZIP
 - Consistent Versions
