@@ -11,6 +11,14 @@ description: |
     pull-requests: write
   ```
 
+  **Caller workflow must keep the job-level guard** so comments on plain issues
+  never reach these steps:
+  ```yaml
+  jobs:
+    build-zip:
+      if: github.event_name != 'issue_comment' || github.event.issue.pull_request
+  ```
+
   Pass `COMPOSER_AUTH` via `env` on the step when private Composer packages are required.
   Checkout stays on the pull request head.
 
@@ -86,8 +94,11 @@ runs:
     - name: Post distribution instructions
       if: github.event_name == 'pull_request'
       uses: actions/github-script@v7
+      env:
+        UPSERT_BOT_COMMENT_PATH: ${{ github.action_path }}/upsert-bot-comment.js
       with:
         script: |
+          const upsertBotComment = require(process.env.UPSERT_BOT_COMMENT_PATH);
           const marker = '<!-- polylang-distribute-instructions -->';
           const body = [
             marker,
@@ -102,32 +113,7 @@ runs:
             'Or run manually from **Actions → Build distribution ZIP** and select this branch.',
           ].join('\n');
 
-          const { data: comments } = await github.rest.issues.listComments({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            issue_number: context.issue.number,
-            per_page: 100,
-          });
-
-          const existing = comments.find((c) =>
-            c.user.type === 'Bot' && c.body?.includes(marker)
-          );
-
-          if (existing) {
-            await github.rest.issues.updateComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              comment_id: existing.id,
-              body,
-            });
-          } else {
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              body,
-            });
-          }
+          await upsertBotComment(github, context, marker, body);
 
     - name: Checkout caller repository
       if: steps.plan.outputs.should-build == 'true'
@@ -197,12 +183,28 @@ runs:
 
     # Stable alias so consumers can always fetch the latest non-PR ZIP.
     # overwrite deletes the previous alias so only one "latest" remains.
+    # The alias keeps a fixed 15-day retention on purpose: a short-lived run
+    # (2 days) must not shorten the "latest" pointer. The main artifact uses
+    # the retention computed in "Resolve distribution version".
     - name: Prepare latest artifact alias
       if: steps.plan.outputs.should-build == 'true' && inputs.latest-alias != '' && github.event_name != 'issue_comment'
       shell: bash
       env:
         LATEST_ALIAS: ${{ inputs.latest-alias }}
-      run: cp dist/*.zip "dist/${LATEST_ALIAS}"
+      run: |
+        # Plain .zip filename only: no path separators, no shell metacharacters
+        # (command substitution fires even inside double quotes).
+        if [[ ! "$LATEST_ALIAS" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.zip$ ]]; then
+          echo "::error::latest-alias must be a plain .zip filename, got \"$LATEST_ALIAS\"."
+          exit 1
+        fi
+        shopt -s nullglob
+        zips=(dist/*.zip)
+        if [ "${#zips[@]}" -ne 1 ]; then
+          echo "::error::Expected exactly one dist/*.zip to alias, found ${#zips[@]}."
+          exit 1
+        fi
+        cp "${zips[0]}" "dist/$LATEST_ALIAS"
 
     - name: Upload latest artifact alias
       if: steps.plan.outputs.should-build == 'true' && inputs.latest-alias != '' && github.event_name != 'issue_comment'
@@ -228,8 +230,11 @@ runs:
     - name: Comment failed run link
       if: failure() && steps.plan.outputs.should-build == 'true' && github.event_name == 'issue_comment'
       uses: actions/github-script@v7
+      env:
+        UPSERT_BOT_COMMENT_PATH: ${{ github.action_path }}/upsert-bot-comment.js
       with:
         script: |
+          const upsertBotComment = require(process.env.UPSERT_BOT_COMMENT_PATH);
           const marker = '<!-- polylang-distribute-failed -->';
           const initiator = context.payload.comment?.user?.login || '';
           const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
@@ -242,41 +247,4 @@ runs:
             `[View the failed run](${runUrl})`,
           ].join('\n');
 
-          let existing = null;
-          let page = 1;
-
-          for (;;) {
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              per_page: 100,
-              page,
-            });
-
-            existing = comments.find((c) =>
-              c.user.type === 'Bot' && c.body?.includes(marker)
-            );
-
-            if (existing || comments.length < 100) {
-              break;
-            }
-
-            page++;
-          }
-
-          if (existing) {
-            await github.rest.issues.updateComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              comment_id: existing.id,
-              body,
-            });
-          } else {
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              body,
-            });
-          }
+          await upsertBotComment(github, context, marker, body);
